@@ -1,6 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { revalidatePath } from 'next/cache'
 import { prisma } from '@/lib/prisma'
 import { handleApiError, NotFoundError, ConflictError, ValidationError, requireAdmin } from '@/lib/error-handler'
+
+// Bir ürünün güncellenmesi/silinmesi sonrası ISR ile cache'lenmiş
+// public sayfaların önbelleğini temizler (aksi halde eski veriler görünmeye devam eder)
+function revalidateProductPages(slug?: string | null) {
+    revalidatePath('/products')
+    if (slug) {
+        revalidatePath(`/products/${slug}`)
+    }
+}
 
 export async function DELETE(
     request: NextRequest,
@@ -48,6 +58,8 @@ export async function DELETE(
                 },
             })
 
+            revalidateProductPages(product.slug)
+
             return NextResponse.json(
                 {
                     message:
@@ -63,6 +75,8 @@ export async function DELETE(
         await prisma.product.delete({
             where: { id: productId },
         })
+
+        revalidateProductPages(product.slug)
 
         return NextResponse.json(
             { message: 'Ürün başarıyla silindi', softDeleted: false },
@@ -353,6 +367,9 @@ export async function PUT(
                 }
             }
         })
+
+        // ISR cache'ini temizle ki güncel varyasyonlar detay sayfasında hemen görünsün
+        revalidateProductPages(productWithVariations?.slug)
 
         return NextResponse.json(productWithVariations)
 
