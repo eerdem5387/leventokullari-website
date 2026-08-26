@@ -98,7 +98,8 @@ export async function POST(request: NextRequest) {
                 customerEmail: order.user.email,
                 customerName: order.user.name,
                 customerPhone: order.user.phone ?? '',
-                installments: paymentData.installments ?? undefined
+                // Taksitsiz satış: her zaman tek çekim
+                installments: undefined
             })
 
             if (!ziraatResponse.success || !ziraatResponse.redirectUrl) {
