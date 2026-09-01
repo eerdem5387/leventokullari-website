@@ -41,6 +41,7 @@ export default function PaymentPage() {
   const [isLoading, setIsLoading] = useState(true)
   const [isProcessing, setIsProcessing] = useState(false)
   const [error, setError] = useState('')
+  const [installments, setInstallments] = useState<'1' | '2'>('1')
 
   useEffect(() => {
     fetchOrder()
@@ -80,12 +81,12 @@ export default function PaymentPage() {
       const token = localStorage.getItem('token')
       const guestEmail = localStorage.getItem('userEmail') || ''
 
-      // Taksitsiz satış: installments gönderilmez (tek çekim)
       const payload = {
         orderId,
         amount: order?.finalAmount ? Number(order.finalAmount) : 0,
         method: 'CREDIT_CARD',
-        guestEmail: !token ? guestEmail : undefined
+        guestEmail: !token ? guestEmail : undefined,
+        installments: installments === '1' ? undefined : installments
       }
 
       const res = await fetch('/api/payment/process', {
@@ -224,8 +225,36 @@ export default function PaymentPage() {
                   <h3 className="text-sm font-bold text-blue-900">3D Secure ile Ödeme</h3>
                 </div>
                 <p className="text-sm text-blue-800">
-                  Kart bilgilerinizi bankanın güvenli ödeme sayfasında gireceksiniz. Ödeme tek çekim olarak alınır.
+                  Kart bilgilerinizi bankanın güvenli ödeme sayfasında gireceksiniz.
                 </p>
+              </div>
+
+              <div className="space-y-3">
+                <p className="text-sm font-semibold text-gray-700">Taksit seçenekleri</p>
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setInstallments('1')}
+                    className={`flex-1 px-3 py-2 rounded-xl border text-sm font-medium transition-all ${
+                      installments === '1'
+                        ? 'border-green-600 bg-green-50 text-gray-900 ring-2 ring-green-200'
+                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
+                    }`}
+                  >
+                    Tek çekim
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInstallments('2')}
+                    className={`flex-1 px-3 py-2 rounded-xl border text-sm font-medium transition-all ${
+                      installments === '2'
+                        ? 'border-green-600 bg-green-50 text-gray-900 ring-2 ring-green-200'
+                        : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
+                    }`}
+                  >
+                    2 Taksit
+                  </button>
+                </div>
               </div>
 
               <button
