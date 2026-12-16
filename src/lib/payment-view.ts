@@ -32,6 +32,10 @@ interface OrderLike {
     createdAt: Date | string
     items: { productId: string; variationId: string | null }[]
     payments?: { status: string; gatewayResponse: string | null; createdAt: Date | string }[]
+    /** Öğrenci adı siparişte ayrıca tutuluyorsa (kitap sitesi) */
+    studentName?: string | null
+    /** Başka kaynaktan (ör. hata kayıtları) gelen başarısızlık sebebi */
+    failureReason?: string | null
 }
 
 const ABANDON_AFTER_MS = 30 * 60 * 1000
@@ -40,9 +44,28 @@ const ABANDON_AFTER_MS = 30 * 60 * 1000
 // ve mükerrer ödeme uyarısı verilmez.
 const SIMPLE_RETRY_WINDOW_MS = 3 * 24 * 60 * 60 * 1000
 
-export function itemKey(order: { userId: string }, item: { productId: string; variationId: string | null }) {
-    // Öğrencili ürünlerde anahtar öğrencidir (veli farklı e-postayla ödese bile eşleşir)
-    return item.variationId ? `v:${item.variationId}` : `p:${order.userId}:${item.productId}`
+export function normalizeName(name: string) {
+    return name.trim().replace(/\s+/g, ' ').toLocaleLowerCase('tr-TR')
+}
+
+/**
+ * Kalemin "kimin için" ödendiğini belirten anahtar.
+ * strong=true: öğrenci belli (varyasyon ya da öğrenci adı) — veli farklı e-postayla ödese bile eşleşir.
+ * strong=false: sadece veli + ürün biliniyor — sadece kısa süre içindeki tekrar denemeler eşleştirilir.
+ */
+export function itemKey(
+    order: { userId: string; studentName?: string | null },
+    item: { productId: string; variationId: string | null }
+): { key: string; strong: boolean } {
+    if (item.variationId) return { key: `v:${item.variationId}`, strong: true }
+    if (order.studentName && order.studentName.trim()) {
+        return { key: `s:${normalizeName(order.studentName)}:${item.productId}`, strong: true }
+    }
+    return { key: `p:${order.userId}:${item.productId}`, strong: false }
+}
+
+function weakKey(order: { userId: string }, item: { productId: string }) {
+    return `p:${order.userId}:${item.productId}`
 }
 
 export function paymentErrorText(gatewayResponse: string | null): string | undefined {
@@ -62,19 +85,26 @@ export function computePaymentViews<T extends OrderLike>(orders: T[]): Map<strin
     for (const o of orders) {
         if (o.paymentStatus !== 'COMPLETED') continue
         for (const it of o.items) {
-            const k = itemKey(o, it)
-            const list = paidBy.get(k) || []
-            if (!list.some(x => x.orderNumber === o.orderNumber)) list.push({ orderNumber: o.orderNumber, at: new Date(o.createdAt).getTime() })
-            paidBy.set(k, list)
+            const keys = [itemKey(o, it).key]
+            if (!it.variationId) keys.push(weakKey(o, it)) // öğrenci adı farklı yazılmış olabilir
+            for (const k of new Set(keys)) {
+                const list = paidBy.get(k) || []
+                if (!list.some(x => x.orderNumber === o.orderNumber)) list.push({ orderNumber: o.orderNumber, at: new Date(o.createdAt).getTime() })
+                paidBy.set(k, list)
+            }
         }
     }
 
     // Ödenmemiş bir siparişteki kalem için onu karşılayan ödenmiş siparişler
     const coveringPaid = (o: OrderLike, it: { productId: string; variationId: string | null }) => {
-        const list = paidBy.get(itemKey(o, it)) || []
-        if (it.variationId) return list.map(x => x.orderNumber)
+        const { key, strong } = itemKey(o, it)
         const created = new Date(o.createdAt).getTime()
-        return list.filter(x => x.at >= created && x.at - created <= SIMPLE_RETRY_WINDOW_MS).map(x => x.orderNumber)
+        const strongMatches = strong ? (paidBy.get(key) || []).map(x => x.orderNumber) : []
+        if (strongMatches.length || it.variationId) return strongMatches
+        // Aynı veli aynı ürünü kısa süre içinde ödediyse bu deneme de karşılanmış sayılır
+        return (paidBy.get(weakKey(o, it)) || [])
+            .filter(x => x.at >= created && x.at - created <= SIMPLE_RETRY_WINDOW_MS)
+            .map(x => x.orderNumber)
     }
 
     const views = new Map<string, PaymentView>()
@@ -84,10 +114,19 @@ export function computePaymentViews<T extends OrderLike>(orders: T[]): Map<strin
         const payments = o.payments || []
 
         if (o.paymentStatus === 'COMPLETED') {
+            if (o.status === 'CANCELLED') {
+                views.set(o.id, {
+                    state: 'CANCELLED',
+                    label: 'İptal (ödenmişti)',
+                    detail: 'Ödemesi alınmış sipariş iptal edilmiş. İadenin yapıldığından emin olun.'
+                })
+                continue
+            }
             const others = new Set<string>()
             for (const it of o.items) {
-                if (!it.variationId) continue // mükerrer kontrolü sadece öğrencili ürünlerde
-                for (const x of paidBy.get(itemKey(o, it)) || []) if (x.orderNumber !== o.orderNumber) others.add(x.orderNumber)
+                const { key, strong } = itemKey(o, it)
+                if (!strong) continue // mükerrer kontrolü sadece öğrencisi belli kalemlerde
+                for (const x of paidBy.get(key) || []) if (x.orderNumber !== o.orderNumber) others.add(x.orderNumber)
             }
             if (others.size > 0) {
                 views.set(o.id, {
@@ -99,11 +138,6 @@ export function computePaymentViews<T extends OrderLike>(orders: T[]): Map<strin
             } else {
                 views.set(o.id, { state: 'PAID', label: 'Ödendi' })
             }
-            continue
-        }
-
-        if (o.status === 'CANCELLED') {
-            views.set(o.id, { state: 'CANCELLED', label: 'İptal' })
             continue
         }
 
@@ -149,6 +183,11 @@ export function computePaymentViews<T extends OrderLike>(orders: T[]): Map<strin
             continue
         }
 
+        if (o.status === 'CANCELLED') {
+            views.set(o.id, { state: 'CANCELLED', label: 'İptal' })
+            continue
+        }
+
         const lastFailed = [...payments]
             .filter(p => p.status === 'FAILED')
             .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0]
@@ -156,7 +195,7 @@ export function computePaymentViews<T extends OrderLike>(orders: T[]): Map<strin
             views.set(o.id, {
                 state: 'DECLINED',
                 label: 'Banka reddetti',
-                detail: paymentErrorText(lastFailed?.gatewayResponse ?? null) || 'Ödeme banka tarafından reddedildi'
+                detail: paymentErrorText(lastFailed?.gatewayResponse ?? null) || o.failureReason || 'Ödeme banka tarafından reddedildi'
             })
             continue
         }

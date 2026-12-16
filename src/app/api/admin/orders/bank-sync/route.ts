@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@/lib/prisma'
 import { requireAdmin, handleApiError } from '@/lib/error-handler'
 import { reconcileOrderWithBank } from '@/lib/order-payment'
-import { computePaymentViews } from '@/lib/payment-view'
+import { loadAdminOrders } from '@/lib/admin-orders'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -22,23 +21,14 @@ export async function POST(request: NextRequest) {
         const days = Math.min(Math.max(Number(body.days) || 60, 1), 365)
         const offset = Math.max(Number(body.offset) || 0, 0)
 
-        const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
-        const orders = await prisma.order.findMany({
-            where: { createdAt: { gte: since } },
-            select: {
-                id: true, orderNumber: true, userId: true, status: true, paymentStatus: true, createdAt: true,
-                items: { select: { productId: true, variationId: true } },
-                payments: { select: { status: true, gatewayResponse: true, createdAt: true } }
-            },
-            orderBy: { createdAt: 'desc' }
-        })
+        const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+        const { rows } = await loadAdminOrders()
 
         // Sadece "ödenmemiş" görünen ve başka siparişte ödenmemiş olanları sor
-        const views = computePaymentViews(orders)
-        const candidates = orders.filter(o => {
-            const s = views.get(o.id)?.state
-            return s === 'DECLINED' || s === 'ABANDONED' || s === 'NEEDS_REVIEW'
-        })
+        const candidates = rows.filter(o =>
+            o.createdAt >= since &&
+            (o.view.state === 'DECLINED' || o.view.state === 'ABANDONED' || o.view.state === 'NEEDS_REVIEW')
+        )
 
         const batch = candidates.slice(offset, offset + BATCH_SIZE)
         const results: any[] = []

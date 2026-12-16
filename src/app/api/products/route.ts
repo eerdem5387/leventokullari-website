@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { verifyToken } from '@/lib/auth'
+import { updateProduct } from '@/lib/product-save'
 import { z } from 'zod'
 
 const createProductSchema = z.object({
@@ -63,7 +64,6 @@ export async function GET(request: NextRequest) {
             console.log('=== ADMIN PRODUCTS API CALLED ===')
 
             const authHeader = request.headers.get('authorization')
-            console.log('Auth header:', authHeader)
 
             if (!authHeader || !authHeader.startsWith('Bearer ')) {
                 console.log('Auth error: Invalid authorization header')
@@ -74,11 +74,9 @@ export async function GET(request: NextRequest) {
             }
 
             const token = authHeader.substring(7)
-            console.log('Token:', token)
 
             // JWT token'ı doğrula
             const decodedToken = verifyToken(token)
-            console.log('Decoded token:', decodedToken)
 
             if (!decodedToken) {
                 console.log('Token verification failed')
@@ -219,14 +217,14 @@ export async function POST(request: NextRequest) {
 
         const body = await request.json()
         console.log('=== PRODUCT CREATE API CALLED ===')
-        console.log('Request body:', body)
 
         const productData = createProductSchema.parse(body)
         console.log('Parsed product data:', productData)
 
         // Benzersiz slug oluştur
         const baseSlug = productData.name
-            .toLowerCase()
+            .toLocaleLowerCase('tr-TR')
+            .replace(/ı/g, 'i').replace(/ş/g, 's').replace(/ğ/g, 'g').replace(/ü/g, 'u').replace(/ö/g, 'o').replace(/ç/g, 'c')
             .replace(/[^a-z0-9\s-]/g, '')
             .replace(/\s+/g, '-')
             .replace(/-+/g, '-')
@@ -281,59 +279,9 @@ export async function POST(request: NextRequest) {
             }
         })
 
-        // Eğer varyasyonlu ürünse varyasyonları ekle
+        // Varyasyonlu ürünse seçenekleri toplu ve hızlı şekilde ekle
         if (productData.productType === 'VARIABLE' && productVariations && productVariations.length > 0) {
-            for (const variationData of productVariations) {
-                // Önce varyasyonu oluştur
-                const variation = await prisma.productVariation.create({
-                    data: {
-                        productId: product.id,
-                        sku: variationData.sku || undefined,
-                        price: parseFloat(variationData.price),
-                        stock: parseInt(variationData.stock)
-                    }
-                })
-
-                // Varyasyon özelliklerini ekle
-                for (const attr of variationData.attributes) {
-                    // Önce özellik değerini bul veya oluştur
-                    let attributeValue = await prisma.productAttributeValue.findFirst({
-                        where: {
-                            attribute: { name: attr.name },
-                            value: attr.value
-                        }
-                    })
-
-                    if (!attributeValue) {
-                        // Önce özelliği bul veya oluştur
-                        let attribute = await prisma.productAttribute.findUnique({
-                            where: { name: attr.name }
-                        })
-
-                        if (!attribute) {
-                            attribute = await prisma.productAttribute.create({
-                                data: { name: attr.name, type: 'SELECT' }
-                            })
-                        }
-
-                        // Özellik değerini oluştur
-                        attributeValue = await prisma.productAttributeValue.create({
-                            data: {
-                                attributeId: attribute.id,
-                                value: attr.value
-                            }
-                        })
-                    }
-
-                    // Varyasyon özelliğini bağla
-                    await prisma.productVariationAttribute.create({
-                        data: {
-                            variationId: variation.id,
-                            attributeValueId: attributeValue.id
-                        }
-                    })
-                }
-            }
+            await updateProduct(product.id, { ...productData, productType: 'VARIABLE', variations: productVariations })
         }
 
         // Ürünü varyasyonlarla birlikte döndür

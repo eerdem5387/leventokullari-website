@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { revalidatePath } from 'next/cache'
 import { prisma } from '@/lib/prisma'
+import { updateProduct } from '@/lib/product-save'
 import { handleApiError, NotFoundError, ConflictError, ValidationError, requireAdmin } from '@/lib/error-handler'
 
 // Bir ürünün güncellenmesi/silinmesi sonrası ISR ile cache'lenmiş
@@ -137,243 +138,29 @@ export async function PUT(
     { params }: { params: Promise<{ id: string }> }
 ) {
     try {
-        // Admin yetkisi kontrolü
-        const authHeader = request.headers.get('authorization')
-        requireAdmin(authHeader)
-
-        const resolvedParams = await params
-        const productId = resolvedParams.id
-
-        // ID formatını kontrol et
+        requireAdmin(request.headers.get('authorization'))
+        const { id: productId } = await params
         if (!productId || typeof productId !== 'string') {
             throw new ValidationError('Geçersiz ürün ID')
         }
-
         const body = await request.json()
+        const summary = await updateProduct(productId, body)
 
-        // Ürünün var olup olmadığını kontrol et
-        const existingProduct = await prisma.product.findUnique({
-            where: { id: productId },
-            include: {
-                variations: {
-                    include: {
-                        attributes: true
-                    }
-                }
-            }
-        })
-
-        if (!existingProduct) {
-            throw new NotFoundError('Ürün bulunamadı')
-        }
-
-        // Otomatik SKU oluştur (eğer SKU boş veya undefined ise)
-        let sku = body.sku
-        if (!sku || sku.trim() === '') {
-            // Kategori bilgisini al
-            const category = await prisma.category.findUnique({
-                where: { id: body.categoryId },
-                select: { name: true }
-            })
-
-            const categoryPrefix = category?.name?.toUpperCase().replace(/[^A-Z]/g, '') || 'GENEL'
-            const productName = body.name.toUpperCase().replace(/[^A-Z0-9]/g, '')
-            const timestamp = Date.now().toString().slice(-6) // Son 6 hanesi
-            sku = `${categoryPrefix}-${productName}-${timestamp}`
-        }
-
-        // Ürünü güncelle
-        const updatedProduct = await prisma.product.update({
-            where: { id: productId },
-            data: {
-                name: body.name,
-                description: body.description,
-                price: body.price,
-                comparePrice: body.comparePrice,
-                stock: body.stock,
-                sku: sku,
-                categoryId: body.categoryId,
-                isActive: body.isActive,
-                isFeatured: body.isFeatured,
-                images: body.images
-            },
-            include: {
-                category: true
-            }
-        })
-
-        // Varyasyonlu ürünse varyasyonları güncelle
-        if (body.productType === 'VARIABLE' && body.variations && Array.isArray(body.variations)) {
-            const incomingVariationIds = new Set<string>()
-            const existingVariationIds = existingProduct.variations.map(v => v.id)
-
-            // Gelen varyasyonları işle
-            for (const variationData of body.variations) {
-                // Varyasyon ID'sini kontrol et (geçici ID'ler var- veya quick- ile başlayabilir)
-                const isNewVariation = !variationData.id || 
-                                      variationData.id.startsWith('var-') || 
-                                      variationData.id.startsWith('quick-') ||
-                                      !existingVariationIds.includes(variationData.id)
-
-                if (isNewVariation) {
-                    // Yeni varyasyon oluştur
-                    const newVariation = await prisma.productVariation.create({
-                        data: {
-                            productId: productId,
-                            sku: variationData.sku || undefined,
-                            price: parseFloat(variationData.price),
-                            stock: parseInt(variationData.stock || '0')
-                        }
-                    })
-
-                    incomingVariationIds.add(newVariation.id)
-
-                    // Varyasyon özelliklerini ekle
-                    if (variationData.attributes && Array.isArray(variationData.attributes)) {
-                        for (const attr of variationData.attributes) {
-                            // Önce özellik değerini bul veya oluştur
-                            let attributeValue = await prisma.productAttributeValue.findFirst({
-                                where: {
-                                    attribute: { name: attr.name },
-                                    value: attr.value
-                                }
-                            })
-
-                            if (!attributeValue) {
-                                // Önce özelliği bul veya oluştur
-                                let attribute = await prisma.productAttribute.findUnique({
-                                    where: { name: attr.name }
-                                })
-
-                                if (!attribute) {
-                                    attribute = await prisma.productAttribute.create({
-                                        data: { name: attr.name, type: 'SELECT' }
-                                    })
-                                }
-
-                                // Özellik değerini oluştur
-                                attributeValue = await prisma.productAttributeValue.create({
-                                    data: {
-                                        attributeId: attribute.id,
-                                        value: attr.value
-                                    }
-                                })
-                            }
-
-                            // Varyasyon özelliğini bağla
-                            await prisma.productVariationAttribute.create({
-                                data: {
-                                    variationId: newVariation.id,
-                                    attributeValueId: attributeValue.id
-                                }
-                            })
-                        }
-                    }
-                } else {
-                    // Mevcut varyasyonu güncelle
-                    incomingVariationIds.add(variationData.id)
-
-                    await prisma.productVariation.update({
-                        where: { id: variationData.id },
-                        data: {
-                            sku: variationData.sku || undefined,
-                            price: parseFloat(variationData.price),
-                            stock: parseInt(variationData.stock || '0')
-                        }
-                    })
-
-                    // Varyasyon özelliklerini güncelle (önce mevcut özellikleri sil, sonra yenilerini ekle)
-                    await prisma.productVariationAttribute.deleteMany({
-                        where: { variationId: variationData.id }
-                    })
-
-                    // Yeni özellikleri ekle
-                    if (variationData.attributes && Array.isArray(variationData.attributes)) {
-                        for (const attr of variationData.attributes) {
-                            // Önce özellik değerini bul veya oluştur
-                            let attributeValue = await prisma.productAttributeValue.findFirst({
-                                where: {
-                                    attribute: { name: attr.name },
-                                    value: attr.value
-                                }
-                            })
-
-                            if (!attributeValue) {
-                                // Önce özelliği bul veya oluştur
-                                let attribute = await prisma.productAttribute.findUnique({
-                                    where: { name: attr.name }
-                                })
-
-                                if (!attribute) {
-                                    attribute = await prisma.productAttribute.create({
-                                        data: { name: attr.name, type: 'SELECT' }
-                                    })
-                                }
-
-                                // Özellik değerini oluştur
-                                attributeValue = await prisma.productAttributeValue.create({
-                                    data: {
-                                        attributeId: attribute.id,
-                                        value: attr.value
-                                    }
-                                })
-                            }
-
-                            // Varyasyon özelliğini bağla
-                            await prisma.productVariationAttribute.create({
-                                data: {
-                                    variationId: variationData.id,
-                                    attributeValueId: attributeValue.id
-                                }
-                            })
-                        }
-                    }
-                }
-            }
-
-            // Silinen varyasyonları kaldır (gelen listede olmayan mevcut varyasyonlar)
-            const variationsToDelete = existingVariationIds.filter(id => !incomingVariationIds.has(id))
-            if (variationsToDelete.length > 0) {
-                await prisma.productVariation.deleteMany({
-                    where: {
-                        id: { in: variationsToDelete }
-                    }
-                })
-            }
-        } else if (body.productType === 'SIMPLE') {
-            // Basit ürünse tüm varyasyonları sil
-            await prisma.productVariation.deleteMany({
-                where: { productId: productId }
-            })
-        }
-
-        // Güncellenmiş ürünü varyasyonlarla birlikte döndür
-        const productWithVariations = await prisma.product.findUnique({
+        const product = await prisma.product.findUnique({
             where: { id: productId },
             include: {
                 category: true,
                 variations: {
-                    include: {
-                        attributes: {
-                            include: {
-                                attributeValue: {
-                                    include: {
-                                        attribute: true
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    include: { attributes: { include: { attributeValue: { include: { attribute: true } } } } }
                 }
             }
         })
+        revalidatePath('/products')
+        if (product?.slug) revalidatePath(`/products/${product.slug}`)
+        revalidatePath('/')
 
-        // ISR cache'ini temizle ki güncel varyasyonlar detay sayfasında hemen görünsün
-        revalidateProductPages(productWithVariations?.slug)
-
-        return NextResponse.json(productWithVariations)
-
+        return NextResponse.json({ ...product, _summary: summary })
     } catch (error) {
         return handleApiError(error)
     }
-} 
+}

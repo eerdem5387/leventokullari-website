@@ -1,71 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@/lib/prisma'
 import { requireAdmin, handleApiError } from '@/lib/error-handler'
-import { computePaymentViews } from '@/lib/payment-view'
+import { loadAdminOrders } from '@/lib/admin-orders'
 
 export const dynamic = 'force-dynamic'
 
+// Admin sipariş listesi: her sipariş için gerçek ödeme durumu (başka siparişte ödendi, banka reddetti vb.)
 export async function GET(request: NextRequest) {
     try {
         requireAdmin(request.headers.get('authorization'))
-
-        // Tüm siparişleri getir (admin için)
-        const orders = await prisma.order.findMany({
-            include: {
-                user: {
-                    select: {
-                        id: true,
-                        name: true,
-                        email: true
-                    }
-                },
-                items: {
-                    include: {
-                        product: {
-                            include: {
-                                category: {
-                                    select: { id: true, name: true }
-                                }
-                            }
-                        },
-                        variation: {
-                            include: {
-                                attributes: {
-                                    include: {
-                                        attributeValue: {
-                                            include: {
-                                                attribute: true
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                payments: {
-                    select: { status: true, gatewayResponse: true, createdAt: true },
-                    orderBy: { createdAt: 'desc' }
-                },
-                shippingAddress: true,
-                billingAddress: true,
-                _count: {
-                    select: { items: true }
-                }
-            },
-            orderBy: { createdAt: 'desc' }
-        })
-
-        const views = computePaymentViews(orders)
-
-        const result = orders.map(({ payments, ...o }) => ({
-            ...o,
-            paymentAttempts: payments.length,
-            paymentView: views.get(o.id),
-            students: o.items.flatMap(i => i.variation?.attributes.map(a => a.attributeValue.value) || [])
-        }))
-
-        return NextResponse.json(result)
+        const { rows } = await loadAdminOrders()
+        return NextResponse.json(rows, { headers: { 'Cache-Control': 'private, no-store' } })
     } catch (error) {
         return handleApiError(error)
     }
