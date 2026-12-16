@@ -1,48 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { verifyToken } from '@/lib/auth'
+import { requireAdmin, handleApiError } from '@/lib/error-handler'
+import { computePaymentViews } from '@/lib/payment-view'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET(request: NextRequest) {
     try {
-        console.log('=== ADMIN ORDERS LIST API CALLED ===')
-
-        // Authorization header'dan token'ı al
-        const authHeader = request.headers.get('authorization')
-        console.log('Auth header:', authHeader)
-
-        if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            console.log('Auth error: Invalid authorization header')
-            return NextResponse.json(
-                { error: 'Yetkilendirme gerekli' },
-                { status: 401 }
-            )
-        }
-
-        const token = authHeader.substring(7)
-        console.log('Token:', token)
-
-        // JWT token'ı doğrula
-        const decodedToken = verifyToken(token)
-        console.log('Decoded token:', decodedToken)
-
-        if (!decodedToken) {
-            console.log('Token verification failed')
-            return NextResponse.json(
-                { error: 'Geçersiz token' },
-                { status: 401 }
-            )
-        }
-
-        // Admin kontrolü
-        if (decodedToken.role !== 'ADMIN') {
-            console.log('Access denied: Not admin')
-            return NextResponse.json(
-                { error: 'Admin yetkisi gerekli' },
-                { status: 403 }
-            )
-        }
+        requireAdmin(request.headers.get('authorization'))
 
         // Tüm siparişleri getir (admin için)
         const orders = await prisma.order.findMany({
@@ -78,6 +43,10 @@ export async function GET(request: NextRequest) {
                         }
                     }
                 },
+                payments: {
+                    select: { status: true, gatewayResponse: true, createdAt: true },
+                    orderBy: { createdAt: 'desc' }
+                },
                 shippingAddress: true,
                 billingAddress: true,
                 _count: {
@@ -87,13 +56,17 @@ export async function GET(request: NextRequest) {
             orderBy: { createdAt: 'desc' }
         })
 
-        console.log('Found orders:', orders.length)
-        return NextResponse.json(orders)
+        const views = computePaymentViews(orders)
+
+        const result = orders.map(({ payments, ...o }) => ({
+            ...o,
+            paymentAttempts: payments.length,
+            paymentView: views.get(o.id),
+            students: o.items.flatMap(i => i.variation?.attributes.map(a => a.attributeValue.value) || [])
+        }))
+
+        return NextResponse.json(result)
     } catch (error) {
-        console.error('Error fetching admin orders:', error)
-        return NextResponse.json(
-            { error: 'Siparişler getirilemedi' },
-            { status: 500 }
-        )
+        return handleApiError(error)
     }
-} 
+}

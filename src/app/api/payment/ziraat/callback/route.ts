@@ -2,121 +2,100 @@ import { NextRequest, NextResponse } from 'next/server'
 import { ziraatPaymentService } from '@/lib/ziraat-payment'
 import { prisma } from '@/lib/prisma'
 import { emailService } from '@/lib/email'
+import { markOrderPaid, markOrderPaymentFailed, recordUnverifiedCallback } from '@/lib/order-payment'
 
 // Helper to get base URL from request
 function getBaseUrl(request: NextRequest): string {
-    // Önce environment variable'dan kontrol et
     if (process.env.NEXT_PUBLIC_BASE_URL) {
         return process.env.NEXT_PUBLIC_BASE_URL
     }
-    
-    // Request'ten host bilgisini al
     const host = request.headers.get('host') || ''
-    const protocol = request.headers.get('x-forwarded-proto') || 
-                     (host.includes('localhost') ? 'http' : 'https')
-    
+    const protocol = request.headers.get('x-forwarded-proto') ||
+        (host.includes('localhost') ? 'http' : 'https')
     return `${protocol}://${host}`
 }
 
-// Helper to process callback data (works for both POST formData and GET searchParams)
+// Banka cevabını loglarken kart/kimlik bilgilerini gizle
+function redact(data: Record<string, any>) {
+    const hidden = ['HASH', 'hash', 'cavv', 'md', 'xid', 'EXTRA.CARDHOLDERNAME', 'digest']
+    const out: Record<string, any> = {}
+    for (const [k, v] of Object.entries(data)) out[k] = hidden.includes(k) ? '***' : v
+    return out
+}
+
+// POST formData ve GET searchParams için ortak işleyici
 async function handleCallback(data: Record<string, any>, baseUrl: string) {
-    console.log('Ziraat Callback Data:', data)
-    // Hata durumunda tüm veriyi logla (debug için)
-    if (data["Response"] && data["Response"].toLowerCase() !== "approved") {
-        console.log('Ziraat Payment Failed - Full Response:', JSON.stringify(data, null, 2))
+    const orderId = data['oid'] || data['OID'] || data['OrderId'] || data['ReturnOid']
+
+    if (!orderId) {
+        return { redirectUrl: `${baseUrl}/payment/fail?error=SiparisNoBulunamadi` }
     }
 
     const result = await ziraatPaymentService.verifyCallback(data)
-    const orderId = data["oid"] || data["OID"] || data["OrderId"]
+    const amount = Number(data.amount || 0)
+    const transactionId = data.TransId || null
 
-    if (!orderId) {
-        return { 
-            success: false, 
-            redirectUrl: `${baseUrl}/payment/fail?error=SiparisNoBulunamadi` 
-        }
+    if (result.unverified) {
+        // Cevap bankadan geldiği doğrulanamadı: siparişin durumuna dokunma
+        console.error('Ziraat callback doğrulanamadı', redact(data))
+        await recordUnverifiedCallback(orderId, redact(data)).catch(() => {})
+        return { redirectUrl: `${baseUrl}/payment/fail?orderId=${orderId}&error=${encodeURIComponent('Ödeme sonucu doğrulanamadı. Lütfen okulla iletişime geçin.')}` }
     }
 
     if (result.success) {
-        // Ödeme Başarılı - Hızlı redirect için önce siparişi güncelle
-        const order = await prisma.order.update({
-            where: { id: orderId },
-            data: {
-                paymentStatus: 'COMPLETED',
-                status: 'CONFIRMED',
-                notes: `Ziraat POS Onaylandı. AuthCode: ${data.AuthCode}, TransId: ${data.TransId}`
-            },
-            include: { user: true }
+        const paid = await markOrderPaid({
+            orderId,
+            amount,
+            transactionId,
+            gatewayResponse: redact(data),
+            source: 'Ziraat callback'
         })
 
-        // Ödeme kaydı ve e-posta gönderimini asenkron yap (redirect'i bekletme)
-        Promise.all([
-            // Ödeme kaydı
-            prisma.payment.create({
-                data: {
-                    orderId: order.id,
-                    amount: Number(data.amount || 0),
-                    method: 'CREDIT_CARD',
-                    status: 'COMPLETED',
-                    transactionId: data.TransId || `TX-${Date.now()}`,
-                    gatewayResponse: JSON.stringify(data)
-                }
-            }).catch((e) => {
-                console.warn('Payment record creation failed (likely duplicate):', e)
-            }),
-            // E-posta gönderimi
-            emailService.sendOrderStatusUpdate(order, order.user.email, 'CONFIRMED').catch((e) => {
+        if (paid.status === 'AMOUNT_MISMATCH') {
+            return { redirectUrl: `${baseUrl}/payment/fail?orderId=${orderId}&error=${encodeURIComponent('Ödeme tutarı sipariş tutarıyla uyuşmuyor. Lütfen okulla iletişime geçin.')}` }
+        }
+
+        // E-postayı sadece ilk onayda gönder (banka aynı sonucu iki kez bildirebilir)
+        if (paid.status === 'PAID') {
+            try {
+                const order = await prisma.order.findUnique({ where: { id: orderId }, include: { user: true } })
+                if (order) await emailService.sendOrderStatusUpdate(order, order.user.email, 'CONFIRMED')
+            } catch (e) {
                 console.error('Email send error:', e)
-            })
-        ]).catch((e) => {
-            console.error('Background tasks error:', e)
-        })
-
-        // Hemen redirect yap (bekleme süresini kısalt)
-        return {
-            success: true,
-            redirectUrl: `${baseUrl}/payment/success?orderId=${orderId}`
-        }
-
-    } else {
-        // Ödeme Başarısız
-        await prisma.order.update({
-            where: { id: orderId },
-            data: {
-                paymentStatus: 'FAILED',
-                notes: `Ziraat POS Hatası: ${result.error}`
             }
-        })
-
-        try {
-            await prisma.payment.create({
-                data: {
-                    orderId: orderId,
-                    amount: Number(data.amount || 0),
-                    method: 'CREDIT_CARD',
-                    status: 'FAILED',
-                    transactionId: data.TransId, // Başarısız işlemde de dönebilir
-                    gatewayResponse: JSON.stringify({
-                        ...data,
-                        error: result.error,
-                        errorCode: result.errorCode || null,
-                        rawError: result.rawError || null,
-                        procReturnCode: data["ProcReturnCode"] || data["procReturnCode"] || null,
-                        responseCode: data["ResponseCode"] || data["responseCode"] || null
-                    })
-                }
-            })
-        } catch {}
-
-        return {
-            success: false,
-            redirectUrl: `${baseUrl}/payment/fail?orderId=${orderId}&error=${encodeURIComponent(result.error || 'OdemeBasarisiz')}`
         }
+
+        return { redirectUrl: `${baseUrl}/payment/success?orderId=${orderId}` }
+    }
+
+    // Banka reddetti (doğrulanmış cevap)
+    const failState = await markOrderPaymentFailed({
+        orderId,
+        amount,
+        transactionId,
+        gatewayResponse: {
+            ...redact(data),
+            error: result.error,
+            errorCode: result.errorCode || null,
+            rawError: result.rawError || null,
+            procReturnCode: data['ProcReturnCode'] || data['procReturnCode'] || null,
+            responseCode: data['ResponseCode'] || data['responseCode'] || null
+        }
+    })
+
+    if (failState === 'IGNORED_ALREADY_PAID') {
+        // Sipariş zaten ödenmiş; kullanıcıyı başarı sayfasına götür
+        return { redirectUrl: `${baseUrl}/payment/success?orderId=${orderId}` }
+    }
+
+    return {
+        redirectUrl: `${baseUrl}/payment/fail?orderId=${orderId}&error=${encodeURIComponent(result.error || 'OdemeBasarisiz')}`
     }
 }
 
 export async function POST(request: NextRequest) {
+    const baseUrl = getBaseUrl(request)
     try {
-        const baseUrl = getBaseUrl(request)
         const formData = await request.formData()
         const data: Record<string, string> = {}
         formData.forEach((value, key) => {
@@ -124,17 +103,16 @@ export async function POST(request: NextRequest) {
         })
 
         const result = await handleCallback(data, baseUrl)
-        return NextResponse.redirect(result.redirectUrl, 303) // 303 See Other
+        return NextResponse.redirect(result.redirectUrl, 303)
     } catch (error) {
         console.error('Ziraat POST Callback Error:', error)
-        const baseUrl = getBaseUrl(request)
-        return NextResponse.redirect(`${baseUrl}/payment/fail?error=SistemHatasi`)
+        return NextResponse.redirect(`${baseUrl}/payment/fail?error=SistemHatasi`, 303)
     }
 }
 
 export async function GET(request: NextRequest) {
+    const baseUrl = getBaseUrl(request)
     try {
-        const baseUrl = getBaseUrl(request)
         const { searchParams } = new URL(request.url)
         const data: Record<string, string> = {}
         searchParams.forEach((value, key) => {
@@ -145,7 +123,6 @@ export async function GET(request: NextRequest) {
         return NextResponse.redirect(result.redirectUrl, 303)
     } catch (error) {
         console.error('Ziraat GET Callback Error:', error)
-        const baseUrl = getBaseUrl(request)
-        return NextResponse.redirect(`${baseUrl}/payment/fail?error=SistemHatasi`)
+        return NextResponse.redirect(`${baseUrl}/payment/fail?error=SistemHatasi`, 303)
     }
 }

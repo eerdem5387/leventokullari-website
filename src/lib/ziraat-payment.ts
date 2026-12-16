@@ -7,6 +7,21 @@ interface ZiraatPaymentSettings {
   posUrl: string // API endpoint URL
   storeType: string
   testMode: boolean
+  apiUrl?: string
+  apiUser?: string
+  apiPassword?: string
+}
+
+export interface BankOrderStatus {
+  // PAID: banka onaylamış; NOT_PAID: kayıt var ama onay yok (red/iptal);
+  // NOT_FOUND: bankada bu siparişe ait işlem yok; ERROR: sorgu yapılamadı
+  state: 'PAID' | 'NOT_PAID' | 'NOT_FOUND' | 'ERROR'
+  amount?: number
+  transactionId?: string
+  authCode?: string
+  transStat?: string
+  message?: string
+  raw?: Record<string, string>
 }
 
 interface PaymentRequest {
@@ -70,6 +85,9 @@ class ZiraatPaymentService {
         if (!settings.posUrl && dbKey === 'payment.ziraatApiUrl') settings.posUrl = setting.value
         if (dbKey === 'payment.ziraatStoreType') settings.storeType = setting.value
         if (dbKey === 'payment.ziraatTestMode') settings.testMode = setting.value === 'true'
+        if (dbKey === 'payment.ziraatApiUrl') settings.apiUrl = setting.value
+        if (dbKey === 'payment.ziraatProvUsername') settings.apiUser = setting.value
+        if (dbKey === 'payment.ziraatProvPassword') settings.apiPassword = setting.value
         // Eski formata göre de kontrol (payment.ziraat.merchantId gibi)
         if (dbKey.split('.').length === 3) {
             const subKey = dbKey.split('.')[2]
@@ -96,7 +114,10 @@ class ZiraatPaymentService {
         storeKey: settings.storeKey,
         posUrl: settings.posUrl,
         storeType: settings.storeType,
-        testMode: settings.testMode
+        testMode: settings.testMode,
+        apiUrl: settings.apiUrl,
+        apiUser: settings.apiUser,
+        apiPassword: settings.apiPassword
       }
 
       return true
@@ -144,10 +165,8 @@ class ZiraatPaymentService {
    * Ödeme isteği oluşturur ve bankaya gönderilecek form verilerini hazırlar.
    */
   async createPaymentRequest(data: PaymentRequest): Promise<PaymentResponse> {
-    if (!this.settings) {
-        const init = await this.initialize()
-        if (!init) return { success: false, error: 'Ödeme sistemi yapılandırılamadı (Ayarlar eksik)' }
-    }
+    const init = await this.initialize()
+    if (!init) return { success: false, error: 'Ödeme sistemi yapılandırılamadı (Ayarlar eksik)' }
 
     try {
         const rnd = String(Date.now())
@@ -249,9 +268,10 @@ class ZiraatPaymentService {
   /**
    * Bankadan dönen callback isteğini doğrular.
    */
-  async verifyCallback(data: Record<string, any>): Promise<{ success: boolean; error?: string; errorCode?: string; rawError?: string }> {
-    if (!this.settings) {
-        await this.initialize()
+  async verifyCallback(data: Record<string, any>): Promise<{ success: boolean; unverified?: boolean; error?: string; errorCode?: string; rawError?: string }> {
+    const init = await this.initialize()
+    if (!init) {
+        return { success: false, unverified: true, error: 'Ödeme ayarları yüklenemedi' }
     }
 
     try {
@@ -259,7 +279,7 @@ class ZiraatPaymentService {
         const incomingHash = (data["HASH"] || data["hash"] || "").toString()
         
         if (!incomingHash) {
-            return { success: false, error: 'Hash bilgisi bulunamadı' }
+            return { success: false, unverified: true, error: 'Hash bilgisi bulunamadı' }
         }
 
         // Hash doğrulama için veriyi hazırla (Gelen parametrelerle aynı algoritmayı çalıştır)
@@ -270,9 +290,11 @@ class ZiraatPaymentService {
 
         const calculatedHash = this.createHash(verifyParams)
 
-        if (calculatedHash !== incomingHash) {
-            console.error('Hash uyuşmazlığı:', { incoming: incomingHash, calculated: calculatedHash })
-            return { success: false, error: 'Güvenlik doğrulaması başarısız (Hash mismatch)' }
+        const a = Buffer.from(calculatedHash)
+        const b = Buffer.from(incomingHash)
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            console.error('Ziraat hash uyuşmazlığı')
+            return { success: false, unverified: true, error: 'Güvenlik doğrulaması başarısız (Hash mismatch)' }
         }
 
         // İşlem sonucu kontrolü
@@ -288,13 +310,34 @@ class ZiraatPaymentService {
         // Ziraat API'sinden gelen hata bilgilerini topla
         const procReturnCode = data["ProcReturnCode"] || data["procReturnCode"] || ''
         const responseCode = data["ResponseCode"] || data["responseCode"] || ''
-        const errMsg = data["ErrMsg"] || data["errmsg"] || ''
-        
+        let errMsg: string = data["ErrMsg"] || data["errmsg"] || ''
+        const instalment = String(data["Instalment"] || data["taksit"] || '').trim()
+
+        // Banka bazı mesajları Türkçe karakter bozuk gönderiyor; bilinen kodları düzgün metinle değiştir
+        if (errMsg.includes('�')) {
+            const fixed: Record<string, string> = {
+                '93': 'Kartınız e-ticaret işlemlerine kapalıdır. Bankanızı arayınız.',
+                '61': 'İşlem limiti aşıldı.'
+            }
+            errMsg = fixed[procReturnCode] || errMsg
+        }
+
+        // Taksitli denemede kart taksit desteklemiyorsa velinin ne yapacağını söyle
+        const isInstalmentError = /taksit/i.test(errMsg) || (procReturnCode === '58' && instalment && instalment !== '0' && instalment !== '1')
+        if (isInstalmentError) {
+            return {
+                success: false,
+                error: 'Kartınız bu taksit seçeneğini desteklemiyor. Lütfen "Tek Çekim" seçerek tekrar deneyin.',
+                errorCode: procReturnCode || responseCode || undefined,
+                rawError: errMsg || undefined
+            }
+        }
+
         // Hata kodlarına göre detaylı mesaj oluştur
         let errorMessage = errMsg || 'İşlem banka tarafından reddedildi'
-        
-        // ProcReturnCode'a göre daha detaylı açıklama ekle
-        if (procReturnCode) {
+
+        // ProcReturnCode'a göre daha detaylı açıklama ekle (bankanın kendi mesajı yoksa)
+        if (procReturnCode && !errMsg) {
             const detailedMessage = this.getDetailedErrorMessage(procReturnCode, errMsg)
             if (detailedMessage) {
                 errorMessage = detailedMessage
@@ -309,13 +352,83 @@ class ZiraatPaymentService {
         return { 
             success: false, 
             error: errorMessage,
-            errorCode: procReturnCode || responseCode || null,
-            rawError: errMsg || null
+            errorCode: procReturnCode || responseCode || undefined,
+            rawError: errMsg || undefined
         }
 
     } catch (error) {
         console.error('Callback doğrulama hatası:', error)
-        return { success: false, error: 'Doğrulama sırasında hata oluştu' }
+        return { success: false, unverified: true, error: 'Doğrulama sırasında hata oluştu' }
+    }
+  }
+
+  /**
+   * Siparişin bankadaki gerçek durumunu sorgular (Nestpay ORDERSTATUS).
+   * Sanal POS panelinde sorgulama yetkisi olan bir API kullanıcısı gerekir
+   * (Ayarlar > Ödeme > Prov Kullanıcı Adı / Şifre).
+   */
+  async queryOrderStatus(orderId: string): Promise<BankOrderStatus> {
+    const init = await this.initialize()
+    const s = this.settings
+    if (!init || !s) return { state: 'ERROR', message: 'Ödeme ayarları eksik' }
+    if (!s.apiUrl || !s.apiUser || !s.apiPassword) {
+      return { state: 'ERROR', message: 'Banka sorgulaması için API URL, kullanıcı adı ve şifre ayarlarda tanımlı olmalı' }
+    }
+
+    const esc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><CC5Request><Name>${esc(s.apiUser)}</Name><Password>${esc(s.apiPassword)}</Password><ClientId>${esc(s.merchantId)}</ClientId><OrderId>${esc(orderId)}</OrderId><Extra><ORDERSTATUS>QUERY</ORDERSTATUS></Extra></CC5Request>`
+    const url = s.apiUrl.startsWith('http') ? s.apiUrl : `https://${s.apiUrl}`
+
+    let text: string
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'DATA=' + encodeURIComponent(xml),
+        signal: AbortSignal.timeout(15000)
+      })
+      text = await res.text()
+    } catch (e: any) {
+      return { state: 'ERROR', message: `Bankaya ulaşılamadı: ${e?.message || e}` }
+    }
+
+    const raw: Record<string, string> = {}
+    for (const m of text.matchAll(/<([A-Za-z_]+)>([^<]*)<\/\1>/g)) raw[m[1]] = m[2]
+    // ORDERSTATUS alanı "KEY:VALUE\tKEY:VALUE" biçiminde ek bilgi taşıyabilir
+    if (raw.ORDERSTATUS) {
+      for (const part of raw.ORDERSTATUS.split(/\t|\n/)) {
+        const i = part.indexOf(':')
+        if (i > 0 && !(part.slice(0, i) in raw)) raw[part.slice(0, i)] = part.slice(i + 1)
+      }
+    }
+
+    const response = (raw.Response || '').toLowerCase()
+    const errMsg = raw.ErrMsg || ''
+    if (response !== 'approved') {
+      if (/no record|kay[ıi]t bulunamad/i.test(errMsg)) return { state: 'NOT_FOUND', message: errMsg, raw }
+      if (/not authenticated|yetki/i.test(errMsg)) {
+        return { state: 'ERROR', message: 'Banka API kullanıcısının sorgulama yetkisi yok. Ziraat Sanal POS panelinden bu kullanıcıya API/sorgulama yetkisi verilmeli.', raw }
+      }
+      return { state: 'ERROR', message: errMsg || 'Banka sorgusu başarısız', raw }
+    }
+
+    const transStat = (raw.TRANS_STAT || '').toUpperCase()
+    const procRet = raw.PROC_RET_CD || raw.ProcReturnCode || ''
+    const amountRaw = raw.CAPTURE_AMT || raw.ORIG_TRANS_AMT || ''
+    const amount = amountRaw ? Number(amountRaw.replace(',', '.')) : undefined
+
+    // C: tamamlandı, S: gün sonu yapıldı, A: onaylandı
+    const paid = ['C', 'S', 'A'].includes(transStat) && (procRet === '' || procRet === '00')
+    if (!transStat && /no record/i.test(errMsg)) return { state: 'NOT_FOUND', message: errMsg, raw }
+
+    return {
+      state: paid ? 'PAID' : (transStat ? 'NOT_PAID' : 'NOT_FOUND'),
+      amount,
+      transactionId: raw.TRANS_ID || raw.TransId,
+      authCode: raw.AUTH_CODE,
+      transStat,
+      message: errMsg,
+      raw
     }
   }
 }

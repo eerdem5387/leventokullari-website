@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { verifyToken } from '@/lib/auth'
 import { emailService } from '@/lib/email'
-import { handleApiError, UnauthorizedError, NotFoundError, ValidationError, requireAuth, validateRequest } from '@/lib/error-handler'
+import { handleApiError, NotFoundError, ValidationError, requireAuth, validateRequest } from '@/lib/error-handler'
 import { z } from 'zod'
 
 const orderItemSchema = z.object({
     productId: z.string().min(1, 'Ürün ID gerekli'),
     variationId: z.string().optional(),
-    quantity: z.number().min(1, 'Miktar en az 1 olmalı')
+    quantity: z.number().int().min(1, 'Miktar en az 1 olmalı').max(100)
 })
 
 const addressSchema = z.object({
@@ -47,9 +46,7 @@ export async function GET(request: NextRequest) {
                             select: {
                                 id: true,
                                 name: true,
-                                images: true
-                            },
-                            include: {
+                                images: true,
                                 category: {
                                     select: {
                                         id: true,
@@ -57,6 +54,9 @@ export async function GET(request: NextRequest) {
                                     }
                                 }
                             }
+                        },
+                        variation: {
+                            include: { attributes: { include: { attributeValue: true } } }
                         }
                     }
                 },
@@ -70,6 +70,26 @@ export async function GET(request: NextRequest) {
     } catch (error) {
         return handleApiError(error)
     }
+}
+
+type OrderItemInput = z.infer<typeof orderItemSchema>
+
+function itemsSignature(items: { productId: string; variationId?: string | null; quantity: number }[]) {
+    return items
+        .map(i => `${i.productId}|${i.variationId || ''}|${i.quantity}`)
+        .sort()
+        .join(';')
+}
+
+// Aynı ürün aynı siparişte iki kez geldiyse birleştir
+function mergeItems(items: OrderItemInput[]): OrderItemInput[] {
+    const map = new Map<string, OrderItemInput>()
+    for (const i of items) {
+        const key = `${i.productId}|${i.variationId || ''}`
+        const prev = map.get(key)
+        map.set(key, prev ? { ...prev, quantity: prev.quantity + i.quantity } : { ...i })
+    }
+    return Array.from(map.values())
 }
 
 export async function POST(request: NextRequest) {
@@ -96,33 +116,81 @@ export async function POST(request: NextRequest) {
             customerPhone: z.string().optional()
         })
 
-        const { items, shippingAddress, billingAddress, notes, customerEmail, customerName, customerPhone } = validateRequest(guestOrderSchema, body)
+        const parsed = validateRequest(guestOrderSchema, body)
+        const { shippingAddress, billingAddress, notes, customerEmail, customerName, customerPhone } = parsed
+        const items = mergeItems(parsed.items)
+
+        // Ürünleri ve fiyatları sunucudan doğrula (tarayıcıdaki fiyata güvenilmez)
+        let subtotal = 0
+        const pricedItems: { productId: string; variationId: string | null; quantity: number; unitPrice: number }[] = []
+        for (const item of items) {
+            if (item.variationId) {
+                const variation = await prisma.productVariation.findUnique({
+                    where: { id: item.variationId },
+                    select: { price: true, stock: true, productId: true, isActive: true, product: { select: { isActive: true, productType: true } } }
+                })
+                if (!variation || variation.productId !== item.productId) {
+                    throw new NotFoundError('Seçilen öğrenci/seçenek bulunamadı. Lütfen sepetinizi yenileyin.')
+                }
+                if (!variation.product.isActive || !variation.isActive) throw new ValidationError('Ürün aktif değil')
+
+                // Öğrenci için daha önce ödeme alınmış mı?
+                const paidBefore = await prisma.orderItem.findFirst({
+                    where: { variationId: item.variationId, order: { paymentStatus: 'COMPLETED' } },
+                    select: { id: true }
+                })
+                if (paidBefore || variation.stock === 0) {
+                    throw new ValidationError('Seçtiğiniz öğrenci için ödeme daha önce alınmış. Tekrar ödeme yapmanız gerekmiyor; sorunuz varsa okulla iletişime geçin.')
+                }
+                if (variation.stock !== -1 && variation.stock < item.quantity) {
+                    throw new ValidationError('Bu öğrenci için yalnızca bir ödeme yapılabilir. Lütfen adedi 1 yapın.')
+                }
+                const unitPrice = Number(variation.price)
+                if (!(unitPrice > 0)) throw new ValidationError('Bu seçenek için tutar tanımlı değil. Lütfen okulla iletişime geçin.')
+                pricedItems.push({ productId: item.productId, variationId: item.variationId, quantity: item.quantity, unitPrice })
+                subtotal += unitPrice * item.quantity
+            } else {
+                const product = await prisma.product.findUnique({
+                    where: { id: item.productId },
+                    select: { price: true, stock: true, isActive: true, productType: true }
+                })
+                if (!product) throw new NotFoundError('Ürün bulunamadı. Lütfen sepetinizi yenileyin.')
+                if (!product.isActive) throw new ValidationError('Ürün aktif değil')
+                if (product.productType === 'VARIABLE') throw new ValidationError('Lütfen öğrenci seçerek tekrar sepete ekleyin.')
+                if (product.stock !== -1 && product.stock < item.quantity) {
+                    throw new ValidationError('Yetersiz stok')
+                }
+                const unitPrice = Number(product.price)
+                if (!(unitPrice > 0)) throw new ValidationError('Bu ürün için tutar tanımlı değil. Lütfen okulla iletişime geçin.')
+                pricedItems.push({ productId: item.productId, variationId: null, quantity: item.quantity, unitPrice })
+                subtotal += unitPrice * item.quantity
+            }
+        }
 
         // If no auth user, require customerEmail for guest checkout
         if (!userId) {
             if (!customerEmail) {
                 throw new ValidationError('Misafir sipariş için e-posta gereklidir')
             }
-            // Upsert guest user by email
-            const nameParts = (customerName || `${shippingAddress.firstName} ${shippingAddress.lastName}`).trim()
-            const [first, ...rest] = nameParts.split(' ')
-            const displayName = nameParts || 'Müşteri'
+            const email = customerEmail.toLowerCase()
+            const displayName = (customerName || `${shippingAddress.firstName} ${shippingAddress.lastName}`).trim() || 'Müşteri'
 
-            const upserted = await prisma.user.upsert({
-                where: { email: customerEmail.toLowerCase() },
-                update: {
-                    name: displayName,
-                    phone: customerPhone || shippingAddress.phone
-                },
-                create: {
-                    email: customerEmail.toLowerCase(),
-                    password: 'guest',
-                    name: displayName,
-                    phone: customerPhone || shippingAddress.phone,
-                    role: 'CUSTOMER'
-                }
-            })
-            userId = upserted.id
+            // Var olan hesabın bilgileri misafir siparişiyle DEĞİŞTİRİLMEZ
+            const existing = await prisma.user.findUnique({ where: { email } })
+            if (existing) {
+                userId = existing.id
+            } else {
+                const created = await prisma.user.create({
+                    data: {
+                        email,
+                        password: 'guest',
+                        name: displayName,
+                        phone: customerPhone || shippingAddress.phone,
+                        role: 'CUSTOMER'
+                    }
+                })
+                userId = created.id
+            }
         }
 
         // billingAddress undefined ise shippingAddress'i kullan
@@ -134,34 +202,6 @@ export async function POST(request: NextRequest) {
             throw new NotFoundError('Kullanıcı bulunamadı')
         }
 
-        // Toplam tutarı hesapla
-        let subtotal = 0
-        for (const item of items) {
-            if (item.variationId) {
-                const variation = await prisma.productVariation.findUnique({
-                    where: { id: item.variationId },
-                    select: { price: true, stock: true, product: { select: { isActive: true } } }
-                })
-                if (!variation) throw new NotFoundError(`Varyasyon bulunamadı: ${item.variationId}`)
-                if (!variation.product.isActive) throw new ValidationError('Ürün aktif değil')
-                if (variation.stock !== -1 && variation.stock < item.quantity) {
-                    throw new ValidationError('Yetersiz stok (varyasyon)')
-                }
-                subtotal += Number(variation.price) * item.quantity
-            } else {
-                const product = await prisma.product.findUnique({
-                    where: { id: item.productId },
-                    select: { price: true, stock: true, isActive: true }
-                })
-                if (!product) throw new NotFoundError(`Ürün bulunamadı: ${item.productId}`)
-                if (!product.isActive) throw new ValidationError('Ürün aktif değil')
-                if (product.stock !== -1 && product.stock < item.quantity) {
-                    throw new ValidationError('Yetersiz stok')
-                }
-                subtotal += Number(product.price) * item.quantity
-            }
-        }
-
         // Kargo ayarlarını Settings tablosundan oku
         let shippingFee = 0
         try {
@@ -170,19 +210,18 @@ export async function POST(request: NextRequest) {
                 prisma.settings.findUnique({ where: { key: 'shipping.freeShippingThreshold' } })
             ])
 
-            const defaultShippingCost = shippingCostSetting ? parseFloat(shippingCostSetting.value) : 29.99
-            const freeShippingThreshold = freeThresholdSetting ? parseFloat(freeThresholdSetting.value) : 500
+            const defaultShippingCost = shippingCostSetting ? parseFloat(shippingCostSetting.value) : 0
+            const freeShippingThreshold = freeThresholdSetting ? parseFloat(freeThresholdSetting.value) : 0
+            const cost = isFinite(defaultShippingCost) ? defaultShippingCost : 0
 
-            // Eğer eşik 0 veya NaN ise her zaman defaultShippingCost kullan
             if (!isFinite(freeShippingThreshold) || freeShippingThreshold <= 0) {
-                shippingFee = defaultShippingCost
+                shippingFee = cost
             } else {
-                shippingFee = subtotal >= freeShippingThreshold ? 0 : defaultShippingCost
+                shippingFee = subtotal >= freeShippingThreshold ? 0 : cost
             }
         } catch (e) {
-            // Herhangi bir ayar okunamazsa eski davranışa geri dön
-            console.error('Shipping settings read error, falling back to defaults:', e)
-            shippingFee = subtotal > 500 ? 0 : 29.99
+            console.error('Shipping settings read error:', e)
+            shippingFee = 0
         }
 
         const taxAmount = 0
@@ -225,10 +264,64 @@ export async function POST(request: NextRequest) {
         const shippingAddressRecord = await findOrCreateAddress(shippingAddress)
         const billingAddressRecord = await findOrCreateAddress(finalBillingAddress)
 
-        const order = await prisma.order.create({
+        // Ödemesi tamamlanmamış, aynı ürünleri içeren yakın tarihli bir sipariş varsa onu yeniden kullan.
+        // Böylece "kart reddedildi → tekrar dene" her seferinde yeni sipariş oluşturmaz ve admin listesi karışmaz.
+        const signature = itemsSignature(pricedItems)
+        const recentUnpaid = await prisma.order.findMany({
+            where: {
+                userId: dbUser.id,
+                paymentStatus: { in: ['PENDING', 'FAILED'] },
+                status: 'PENDING',
+                createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+            },
+            include: { items: true },
+            orderBy: { createdAt: 'desc' },
+            take: 10
+        })
+        const reusable = recentUnpaid.find(o => itemsSignature(o.items) === signature)
+
+        const orderInclude = {
+            user: true,
+            items: { include: { product: true } }
+        } as const
+
+        let order
+        if (reusable) {
+            order = await prisma.$transaction(async (tx) => {
+                await tx.orderItem.deleteMany({ where: { orderId: reusable.id } })
+                await tx.orderItem.createMany({
+                    data: pricedItems.map(i => ({
+                        orderId: reusable.id,
+                        productId: i.productId,
+                        variationId: i.variationId,
+                        quantity: i.quantity,
+                        unitPrice: i.unitPrice,
+                        totalPrice: i.unitPrice * i.quantity
+                    }))
+                })
+                return tx.order.update({
+                    where: { id: reusable.id },
+                    data: {
+                        totalAmount: subtotal,
+                        shippingFee,
+                        taxAmount,
+                        discountAmount,
+                        finalAmount,
+                        shippingAddressId: shippingAddressRecord.id,
+                        billingAddressId: billingAddressRecord.id,
+                        notes: notes || reusable.notes || '',
+                        paymentStatus: 'PENDING'
+                    },
+                    include: orderInclude
+                })
+            })
+            return NextResponse.json(order, { status: 200 })
+        }
+
+        order = await prisma.order.create({
             data: {
                 userId: dbUser.id,
-                orderNumber: `ORD-${Date.now()}`,
+                orderNumber: `ORD-${Date.now()}${Math.floor(Math.random() * 90 + 10)}`,
                 status: 'PENDING',
                 paymentStatus: 'PENDING',
                 totalAmount: subtotal,
@@ -239,39 +332,22 @@ export async function POST(request: NextRequest) {
                 shippingAddressId: shippingAddressRecord.id,
                 billingAddressId: billingAddressRecord.id,
                 paymentMethod: 'CREDIT_CARD',
-                notes: notes || ''
+                notes: notes || '',
+                // Sipariş ve kalemleri tek seferde (yarım sipariş oluşmasın)
+                items: {
+                    create: pricedItems.map(i => ({
+                        productId: i.productId,
+                        variationId: i.variationId,
+                        quantity: i.quantity,
+                        unitPrice: i.unitPrice,
+                        totalPrice: i.unitPrice * i.quantity
+                    }))
+                }
             },
-            include: {
-                user: true,
-                items: { include: { product: true } }
-            }
+            include: orderInclude
         })
 
-        // Sipariş kalemlerini oluştur
-        for (const item of items) {
-            let unitPrice = 0
-            if (item.variationId) {
-                const variation = await prisma.productVariation.findUnique({ where: { id: item.variationId }, select: { price: true } })
-                if (variation) unitPrice = Number(variation.price)
-            } else {
-                const product = await prisma.product.findUnique({ where: { id: item.productId }, select: { price: true } })
-                if (product) unitPrice = Number(product.price)
-            }
-            if (unitPrice > 0) {
-                await prisma.orderItem.create({
-                    data: {
-                        orderId: order.id,
-                        productId: item.productId,
-                        variationId: item.variationId || null,
-                        quantity: item.quantity,
-                        unitPrice: unitPrice,
-                        totalPrice: unitPrice * item.quantity
-                    }
-                })
-            }
-        }
-
-        // E-posta bildirimleri gönder (asenkron)
+        // E-posta bildirimleri gönder
         try {
             await emailService.sendOrderConfirmation(order, dbUser.email)
             await emailService.sendOrderNotificationToAdmin(order)
@@ -281,4 +357,4 @@ export async function POST(request: NextRequest) {
     } catch (error) {
         return handleApiError(error)
     }
-} 
+}

@@ -3,8 +3,16 @@
 // KALICI ÇÖZÜM: Static generation'ı kapat
 export const dynamic = 'force-dynamic'
 
-import { useState, useEffect } from 'react'
-import { CreditCard, DollarSign, TrendingUp, AlertCircle } from 'lucide-react'
+import { useState, useEffect, useMemo } from 'react'
+import Link from 'next/link'
+import { CreditCard, DollarSign, AlertCircle, CheckCircle2, Search } from 'lucide-react'
+
+interface PaymentView {
+  state: string
+  label: string
+  detail?: string
+  relatedOrderNumbers?: string[]
+}
 
 interface Payment {
   id: string
@@ -12,9 +20,14 @@ interface Payment {
   amount: number
   method: string
   status: string
+  transactionId?: string | null
   createdAt: string
+  errorMessage?: string
+  installments?: string
   order: {
     orderNumber: string
+    paymentStatus: string
+    paymentView?: PaymentView
     user: {
       name: string
       email: string
@@ -38,43 +51,54 @@ interface Payment {
   }
 }
 
+const FILTERS = [
+  { id: 'all', label: 'Tümü' },
+  { id: 'success', label: 'Başarılı' },
+  { id: 'failed-open', label: 'Başarısız (hâlâ ödenmemiş)' },
+  { id: 'failed-resolved', label: 'Başarısız (sonradan ödendi)' },
+]
+
+const formatTL = (v: number) => `₺${v.toLocaleString('tr-TR', { maximumFractionDigits: 2 })}`
+
+// Başarısız bir denemenin ardından öğrencinin ödemesi alındı mı?
+const isResolved = (p: Payment) => {
+  const s = p.order.paymentView?.state
+  return s === 'PAID' || s === 'PAID_DUPLICATE' || s === 'PAID_IN_OTHER_ORDER'
+}
+
 export default function AdminPaymentsPage() {
   const [payments, setPayments] = useState<Payment[]>([])
   const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [filter, setFilter] = useState('all')
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(1)
+  const perPage = 20
 
   useEffect(() => {
     const fetchPayments = async () => {
       try {
-        // Token'ı localStorage'dan al
         const token = localStorage.getItem('token')
         if (!token) {
-          console.error('No token found')
-          setPayments([])
-          setIsLoading(false)
+          setLoadError('Oturum bulunamadı, lütfen tekrar giriş yapın.')
           return
         }
 
         const response = await fetch('/api/payments', {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
+          headers: { 'Authorization': `Bearer ${token}` },
+          cache: 'no-store'
         })
-        
+
         if (response.ok) {
           const data = await response.json()
-          if (Array.isArray(data)) {
-            setPayments(data)
-          } else {
-            console.error('API returned non-array data:', data)
-            setPayments([])
-          }
+          setPayments(Array.isArray(data) ? data : [])
         } else {
-          console.error('Failed to fetch payments:', response.status)
-          setPayments([])
+          const err = await response.json().catch(() => ({}))
+          setLoadError(err.error || `Ödemeler yüklenemedi (${response.status})`)
         }
       } catch (error) {
         console.error('Error fetching payments:', error)
-        setPayments([])
+        setLoadError('Ödemeler yüklenemedi')
       } finally {
         setIsLoading(false)
       }
@@ -83,43 +107,69 @@ export default function AdminPaymentsPage() {
     fetchPayments()
   }, [])
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'COMPLETED':
-        return 'bg-green-100 text-green-800'
-      case 'PENDING':
-        return 'bg-yellow-100 text-yellow-800'
-      case 'FAILED':
-        return 'bg-red-100 text-red-800'
-      default:
-        return 'bg-gray-100 text-gray-800'
+  const stats = useMemo(() => {
+    const ok = payments.filter(p => p.status === 'COMPLETED')
+    const failed = payments.filter(p => p.status === 'FAILED')
+    return {
+      successCount: ok.length,
+      revenue: ok.reduce((s, p) => s + p.amount, 0),
+      failedOpen: failed.filter(p => !isResolved(p)).length,
+      failedResolved: failed.filter(p => isResolved(p)).length
     }
-  }
+  }, [payments])
 
-  const getStatusText = (status: string) => {
-    switch (status) {
-      case 'COMPLETED':
-        return 'Tamamlandı'
-      case 'PENDING':
-        return 'Beklemede'
-      case 'FAILED':
-        return 'Başarısız'
-      default:
-        return status
+  const filtered = useMemo(() => {
+    let r = payments
+    if (filter === 'success') r = r.filter(p => p.status === 'COMPLETED')
+    if (filter === 'failed-open') r = r.filter(p => p.status === 'FAILED' && !isResolved(p))
+    if (filter === 'failed-resolved') r = r.filter(p => p.status === 'FAILED' && isResolved(p))
+    if (search) {
+      const t = search.toLocaleLowerCase('tr-TR')
+      r = r.filter(p =>
+        p.order.orderNumber.toLocaleLowerCase('tr-TR').includes(t) ||
+        p.order.user.name.toLocaleLowerCase('tr-TR').includes(t) ||
+        p.order.user.email.toLocaleLowerCase('tr-TR').includes(t) ||
+        (p.transactionId || '').toLocaleLowerCase('tr-TR').includes(t) ||
+        p.order.items.some(i => i.variation?.attributes.some(a => a.attributeValue.value.toLocaleLowerCase('tr-TR').includes(t)))
+      )
     }
-  }
+    return r
+  }, [payments, filter, search])
 
-  const getMethodText = (method: string) => {
-    switch (method) {
-      case 'CREDIT_CARD':
-        return 'Kredi Kartı'
-      case 'BANK_TRANSFER':
-        return 'Banka Transferi'
-      case 'CASH_ON_DELIVERY':
-        return 'Kapıda Ödeme'
-      default:
-        return method
+  useEffect(() => setPage(1), [filter, search])
+  const totalPages = Math.ceil(filtered.length / perPage)
+  const pageData = filtered.slice((page - 1) * perPage, page * perPage)
+
+  const students = (p: Payment) =>
+    p.order.items.flatMap(i => i.variation?.attributes.map(a => a.attributeValue.value) || []).join(', ')
+
+  const StatusCell = ({ p }: { p: Payment }) => {
+    if (p.status === 'COMPLETED') {
+      return (
+        <span className="inline-flex px-2 py-1 text-xs font-semibold rounded-full bg-green-100 text-green-800">
+          Başarılı
+        </span>
+      )
     }
+    const resolved = isResolved(p)
+    return (
+      <div>
+        <span className="inline-flex px-2 py-1 text-xs font-semibold rounded-full bg-red-100 text-red-800">
+          Başarısız
+        </span>
+        {p.errorMessage && <div className="text-xs text-red-700 mt-1 max-w-xs">{p.errorMessage}</div>}
+        {resolved ? (
+          <div className="text-xs text-green-700 mt-1">
+            ✓ Ödeme sonradan alındı
+            {p.order.paymentView?.relatedOrderNumbers?.length
+              ? ` (#${p.order.paymentView.relatedOrderNumbers.join(', #')})`
+              : ''}
+          </div>
+        ) : (
+          <div className="text-xs text-gray-500 mt-1">Bu öğrenci için henüz ödeme yok</div>
+        )}
+      </div>
+    )
   }
 
   if (isLoading) {
@@ -135,66 +185,78 @@ export default function AdminPaymentsPage() {
       {/* Page Header */}
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Ödemeler</h1>
-        <p className="text-sm sm:text-base text-gray-600">Tüm ödeme işlemlerini görüntüleyin ve yönetin</p>
+        <p className="text-sm sm:text-base text-gray-600">
+          Bankaya yapılan her ödeme denemesi burada listelenir. Başarısız denemelerin altında, öğrencinin ödemesinin sonradan alınıp alınmadığı yazar.
+        </p>
       </div>
+
+      {loadError && (
+        <div className="bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-3">{loadError}</div>
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 lg:gap-6">
-        <div className="bg-white p-3 sm:p-4 lg:p-6 rounded-lg shadow-sm border">
-          <div className="flex flex-col sm:flex-row items-center sm:items-start text-center sm:text-left">
-            <div className="p-1.5 sm:p-2 bg-blue-100 rounded-lg flex-shrink-0 mb-2 sm:mb-0">
-              <CreditCard className="h-4 w-4 sm:h-5 sm:w-5 lg:h-6 lg:w-6 text-blue-600" />
-            </div>
-            <div className="sm:ml-3 lg:ml-4 flex-1 min-w-0">
-              <p className="text-xs sm:text-sm font-medium text-gray-600">Toplam</p>
-              <p className="text-lg sm:text-xl lg:text-2xl font-bold text-gray-900">{payments.length}</p>
+        <div className="bg-white p-4 rounded-lg shadow-sm border">
+          <div className="flex items-center">
+            <div className="p-2 bg-green-100 rounded-lg"><CheckCircle2 className="h-5 w-5 text-green-600" /></div>
+            <div className="ml-3">
+              <p className="text-xs sm:text-sm text-gray-600">Başarılı ödeme</p>
+              <p className="text-lg sm:text-2xl font-bold text-gray-900">{stats.successCount}</p>
             </div>
           </div>
         </div>
-
-        <div className="bg-white p-3 sm:p-4 lg:p-6 rounded-lg shadow-sm border">
-          <div className="flex flex-col sm:flex-row items-center sm:items-start text-center sm:text-left">
-            <div className="p-1.5 sm:p-2 bg-green-100 rounded-lg flex-shrink-0 mb-2 sm:mb-0">
-              <DollarSign className="h-4 w-4 sm:h-5 sm:w-5 lg:h-6 lg:w-6 text-green-600" />
-            </div>
-            <div className="sm:ml-3 lg:ml-4 flex-1 min-w-0">
-              <p className="text-xs sm:text-sm font-medium text-gray-600">Gelir</p>
-              <p className="text-lg sm:text-xl lg:text-2xl font-bold text-gray-900">
-                ₺{payments
-                  .filter(p => p.status === 'COMPLETED')
-                  .reduce((sum, p) => sum + p.amount, 0)
-                  .toLocaleString('tr-TR')}
-              </p>
+        <div className="bg-white p-4 rounded-lg shadow-sm border">
+          <div className="flex items-center">
+            <div className="p-2 bg-blue-100 rounded-lg"><DollarSign className="h-5 w-5 text-blue-600" /></div>
+            <div className="ml-3">
+              <p className="text-xs sm:text-sm text-gray-600">Tahsilat</p>
+              <p className="text-lg sm:text-2xl font-bold text-gray-900">{formatTL(stats.revenue)}</p>
             </div>
           </div>
         </div>
-
-        <div className="bg-white p-3 sm:p-4 lg:p-6 rounded-lg shadow-sm border">
-          <div className="flex flex-col sm:flex-row items-center sm:items-start text-center sm:text-left">
-            <div className="p-1.5 sm:p-2 bg-yellow-100 rounded-lg flex-shrink-0 mb-2 sm:mb-0">
-              <TrendingUp className="h-4 w-4 sm:h-5 sm:w-5 lg:h-6 lg:w-6 text-yellow-600" />
-            </div>
-            <div className="sm:ml-3 lg:ml-4 flex-1 min-w-0">
-              <p className="text-xs sm:text-sm font-medium text-gray-600">Bekleyen</p>
-              <p className="text-lg sm:text-xl lg:text-2xl font-bold text-gray-900">
-                {payments.filter(p => p.status === 'PENDING').length}
-              </p>
+        <div className="bg-white p-4 rounded-lg shadow-sm border">
+          <div className="flex items-center">
+            <div className="p-2 bg-red-100 rounded-lg"><AlertCircle className="h-5 w-5 text-red-600" /></div>
+            <div className="ml-3">
+              <p className="text-xs sm:text-sm text-gray-600">Başarısız, hâlâ ödenmemiş</p>
+              <p className="text-lg sm:text-2xl font-bold text-red-600">{stats.failedOpen}</p>
             </div>
           </div>
         </div>
-
-        <div className="bg-white p-3 sm:p-4 lg:p-6 rounded-lg shadow-sm border">
-          <div className="flex flex-col sm:flex-row items-center sm:items-start text-center sm:text-left">
-            <div className="p-1.5 sm:p-2 bg-red-100 rounded-lg flex-shrink-0 mb-2 sm:mb-0">
-              <AlertCircle className="h-4 w-4 sm:h-5 sm:w-5 lg:h-6 lg:w-6 text-red-600" />
-            </div>
-            <div className="sm:ml-3 lg:ml-4 flex-1 min-w-0">
-              <p className="text-xs sm:text-sm font-medium text-gray-600">Başarısız</p>
-              <p className="text-lg sm:text-xl lg:text-2xl font-bold text-gray-900">
-                {payments.filter(p => p.status === 'FAILED').length}
-              </p>
+        <div className="bg-white p-4 rounded-lg shadow-sm border">
+          <div className="flex items-center">
+            <div className="p-2 bg-gray-100 rounded-lg"><CreditCard className="h-5 w-5 text-gray-600" /></div>
+            <div className="ml-3">
+              <p className="text-xs sm:text-sm text-gray-600">Başarısız, sonradan ödendi</p>
+              <p className="text-lg sm:text-2xl font-bold text-gray-900">{stats.failedResolved}</p>
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Filtreler */}
+      <div className="bg-white p-4 rounded-lg shadow-sm border space-y-3">
+        <div className="flex overflow-x-auto gap-2">
+          {FILTERS.map(f => (
+            <button
+              key={f.id}
+              onClick={() => setFilter(f.id)}
+              className={`px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap ${
+                filter === f.id ? 'bg-gray-900 text-white' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-5 w-5 text-gray-400" />
+          <input
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="Sipariş No, Veli, E-posta, Öğrenci veya Banka İşlem No ara..."
+            className="w-full pl-10 pr-4 py-2.5 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+          />
         </div>
       </div>
 
@@ -204,94 +266,52 @@ export default function AdminPaymentsPage() {
           <table className="w-full">
             <thead className="bg-gray-50">
               <tr>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Ödeme ID
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Ürün
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Müşteri
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Tutar
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Yöntem
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Durum
-                </th>
-                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                  Tarih
-                </th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Tarih</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Sipariş</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Öğrenci / Ürün</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Veli</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Tutar</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Sonuç</th>
               </tr>
             </thead>
             <tbody className="bg-white divide-y divide-gray-200">
-              {payments && payments.length > 0 ? (
-                payments.map((payment) => (
-                    <tr key={payment.id} className="hover:bg-gray-50">
-                      <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                        {payment.id.slice(0, 8)}...
-                      </td>
-                      <td className="px-6 py-4 text-sm text-gray-900">
-                        <div className="max-w-xs">
-                          {payment.order.items.length > 0 ? (
-                            <div className="space-y-1">
-                              {payment.order.items.slice(0, 2).map((item, idx) => (
-                                <div key={item.id}>
-                                  <span className="font-medium">{item.product.name}</span>
-                                  {item.variation && item.variation.attributes.length > 0 && (
-                                    <span className="text-gray-600 ml-1">
-                                      ({item.variation.attributes
-                                        .map(attr => `${attr.attributeValue.attribute.name}: ${attr.attributeValue.value}`)
-                                        .join(', ')})
-                                    </span>
-                                  )}
-                                </div>
-                              ))}
-                              {payment.order.items.length > 2 && (
-                                <div className="text-gray-500 text-xs">
-                                  +{payment.order.items.length - 2} ürün daha
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-gray-500">Ürün bulunamadı</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <div>
-                          <div className="text-sm font-medium text-gray-900">
-                            {payment.order.user.name}
-                          </div>
-                          <div className="text-sm text-gray-500">
-                            {payment.order.user.email}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                        ₺{payment.amount.toLocaleString('tr-TR')}
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                        {getMethodText(payment.method)}
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${getStatusColor(payment.status)}`}>
-                          {getStatusText(payment.status)}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                        {new Date(payment.createdAt).toLocaleDateString('tr-TR')}
-                      </td>
-                    </tr>
+              {pageData.length > 0 ? (
+                pageData.map((payment) => (
+                  <tr key={payment.id} className={`hover:bg-gray-50 align-top ${payment.status === 'FAILED' && isResolved(payment) ? 'opacity-70' : ''}`}>
+                    <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-600">
+                      {new Date(payment.createdAt).toLocaleDateString('tr-TR')}
+                      <div className="text-xs text-gray-400">
+                        {new Date(payment.createdAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </td>
+                    <td className="px-4 py-4 whitespace-nowrap text-sm">
+                      <Link href={`/admin/orders/${payment.orderId}`} className="font-medium text-blue-700 hover:underline">
+                        #{payment.order.orderNumber}
+                      </Link>
+                      {payment.transactionId && (
+                        <div className="text-xs text-gray-400 font-mono">İşlem: {payment.transactionId}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-4 text-sm text-gray-900">
+                      <div className="font-medium">{students(payment) || '-'}</div>
+                      <div className="text-xs text-gray-500">
+                        {Array.from(new Set(payment.order.items.map(i => i.product.name))).join(', ')}
+                      </div>
+                    </td>
+                    <td className="px-4 py-4 text-sm">
+                      <div className="font-medium text-gray-900">{payment.order.user.name}</div>
+                      <div className="text-xs text-gray-500">{payment.order.user.email}</div>
+                    </td>
+                    <td className="px-4 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                      {formatTL(payment.amount)}
+                      {payment.installments && <div className="text-xs text-gray-500">{payment.installments} taksit</div>}
+                    </td>
+                    <td className="px-4 py-4 text-sm"><StatusCell p={payment} /></td>
+                  </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan={7} className="px-6 py-4 text-center text-gray-500">
-                    Henüz ödeme bulunmuyor.
-                  </td>
+                  <td colSpan={6} className="px-6 py-4 text-center text-gray-500">Kayıt bulunamadı.</td>
                 </tr>
               )}
             </tbody>
@@ -301,74 +321,39 @@ export default function AdminPaymentsPage() {
 
       {/* Payments Card View - Mobile */}
       <div className="lg:hidden space-y-3">
-        {payments && payments.length > 0 ? (
-          payments.map((payment) => (
-            <div key={payment.id} className="bg-white rounded-lg shadow-sm border p-4">
-              <div className="flex items-start justify-between mb-3">
-                <div className="flex-1 min-w-0">
-                  <div className="mb-2">
-                    {payment.order.items.length > 0 ? (
-                      <div className="space-y-1">
-                        {payment.order.items.slice(0, 2).map((item) => (
-                          <div key={item.id}>
-                            <h3 className="text-sm font-semibold text-gray-900">
-                              {item.product.name}
-                            </h3>
-                            {item.variation && item.variation.attributes.length > 0 && (
-                              <p className="text-xs text-gray-600 ml-1">
-                                {item.variation.attributes
-                                  .map(attr => `${attr.attributeValue.attribute.name}: ${attr.attributeValue.value}`)
-                                  .join(', ')}
-                              </p>
-                            )}
-                          </div>
-                        ))}
-                        {payment.order.items.length > 2 && (
-                          <p className="text-xs text-gray-500">
-                            +{payment.order.items.length - 2} ürün daha
-                          </p>
-                        )}
-                      </div>
-                    ) : (
-                      <h3 className="text-sm font-semibold text-gray-500">
-                        Ürün bulunamadı
-                      </h3>
-                    )}
-                  </div>
-                  <p className="text-xs text-gray-500 truncate">{payment.order.user.name}</p>
-                  <p className="text-xs text-gray-500 truncate">{payment.order.user.email}</p>
+        {pageData.length > 0 ? (
+          pageData.map((payment) => (
+            <div key={payment.id} className="bg-white rounded-lg shadow-sm border p-4 space-y-2">
+              <div className="flex items-start justify-between">
+                <div className="min-w-0">
+                  <Link href={`/admin/orders/${payment.orderId}`} className="text-sm font-semibold text-blue-700">
+                    #{payment.order.orderNumber}
+                  </Link>
+                  <p className="text-sm text-gray-900">{students(payment) || payment.order.items[0]?.product.name}</p>
+                  <p className="text-xs text-gray-500 truncate">{payment.order.user.name} • {payment.order.user.email}</p>
                 </div>
-                <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ml-2 flex-shrink-0 ${getStatusColor(payment.status)}`}>
-                  {getStatusText(payment.status)}
-                </span>
-              </div>
-              
-              <div className="grid grid-cols-2 gap-3 mb-3 pt-3 border-t border-gray-200">
-                <div>
-                  <p className="text-xs text-gray-500 mb-1">Tutar</p>
-                  <p className="text-sm font-semibold text-gray-900">₺{payment.amount.toLocaleString('tr-TR')}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-gray-500 mb-1">Yöntem</p>
-                  <p className="text-sm text-gray-900">{getMethodText(payment.method)}</p>
-                </div>
-                <div className="col-span-2">
-                  <p className="text-xs text-gray-500 mb-1">Tarih</p>
-                  <p className="text-sm text-gray-900">{new Date(payment.createdAt).toLocaleDateString('tr-TR')}</p>
-                </div>
-                <div className="col-span-2">
-                  <p className="text-xs text-gray-500 mb-1">Ödeme ID</p>
-                  <p className="text-xs font-mono text-gray-600">{payment.id.slice(0, 8)}...</p>
+                <div className="text-right ml-2">
+                  <p className="text-sm font-semibold">{formatTL(payment.amount)}</p>
+                  <p className="text-xs text-gray-500">{new Date(payment.createdAt).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}</p>
                 </div>
               </div>
+              <StatusCell p={payment} />
             </div>
           ))
         ) : (
-          <div className="bg-white rounded-lg shadow-sm border p-6 text-center text-gray-500">
-            Henüz ödeme bulunmuyor.
-          </div>
+          <div className="bg-white rounded-lg shadow-sm border p-6 text-center text-gray-500">Kayıt bulunamadı.</div>
         )}
       </div>
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-gray-500">Sayfa {page} / {totalPages} ({filtered.length} kayıt)</span>
+          <div className="flex gap-2">
+            <button onClick={() => setPage(Math.max(1, page - 1))} disabled={page === 1} className="px-4 py-2 border rounded-lg bg-white text-sm disabled:opacity-50">Önceki</button>
+            <button onClick={() => setPage(Math.min(totalPages, page + 1))} disabled={page === totalPages} className="px-4 py-2 border rounded-lg bg-white text-sm disabled:opacity-50">Sonraki</button>
+          </div>
+        </div>
+      )}
     </div>
   )
-} 
+}

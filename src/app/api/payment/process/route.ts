@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma'
 import { verifyToken } from '@/lib/auth'
 import { z } from 'zod'
 import { ziraatPaymentService } from '@/lib/ziraat-payment'
+import { amountsMatch } from '@/lib/order-payment'
 
 const paymentSchema = z.object({
     orderId: z.string(),
@@ -17,8 +18,6 @@ const paymentSchema = z.object({
 
 export async function POST(request: NextRequest) {
     try {
-        console.log('=== PAYMENT PROCESS API CALLED ===')
-
         const authHeader = request.headers.get('authorization')
         const token = authHeader?.replace('Bearer ', '')
         let payload: any = null
@@ -43,6 +42,8 @@ export async function POST(request: NextRequest) {
                 userId: true,
                 finalAmount: true,
                 paymentStatus: true,
+                status: true,
+                items: { select: { variationId: true } },
                 user: {
                     select: { email: true, name: true, phone: true }
                 }
@@ -76,9 +77,27 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: 'Bu sipariş zaten ödenmiş' }, { status: 400 })
         }
 
+        if (order.status === 'CANCELLED') {
+            return NextResponse.json({ error: 'Bu sipariş iptal edilmiş' }, { status: 400 })
+        }
+
         // Tutar kontrolü
-        if (Number(order.finalAmount) !== paymentData.amount) {
+        if (!amountsMatch(Number(order.finalAmount), paymentData.amount)) {
             return NextResponse.json({ error: 'Ödeme tutarı uyuşmuyor' }, { status: 400 })
+        }
+
+        // Bu siparişteki öğrenci için başka bir siparişte ödeme alınmışsa bankaya gönderme
+        const alreadyPaid = await prisma.orderItem.findFirst({
+            where: {
+                variationId: { in: order.items.map(i => i.variationId).filter((v): v is string => !!v) },
+                order: { paymentStatus: 'COMPLETED', id: { not: order.id } }
+            },
+            select: { order: { select: { orderNumber: true } } }
+        })
+        if (alreadyPaid) {
+            return NextResponse.json({
+                error: `Bu öğrenci için ödeme daha önce alınmış (Sipariş ${alreadyPaid.order.orderNumber}). Tekrar ödeme yapmayın; sorunuz varsa okulla iletişime geçin.`
+            }, { status: 409 })
         }
 
         // Sadece Kredi Kartı için Ziraat POS başlatılır
@@ -90,7 +109,7 @@ export async function POST(request: NextRequest) {
             const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || `${protocol}://${host}`
             
             const ziraatResponse = await ziraatPaymentService.createPaymentRequest({
-                amount: paymentData.amount,
+                amount: Number(order.finalAmount), // tutar her zaman sunucudaki siparişten alınır
                 orderId: order.id,
                 orderNumber: order.orderNumber,
                 successUrl: `${baseUrl}/api/payment/ziraat/callback`,

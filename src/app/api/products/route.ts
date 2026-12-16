@@ -210,6 +210,13 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
     try {
+        // Sadece admin ürün ekleyebilir
+        const auth = request.headers.get('authorization')
+        const decoded = auth?.startsWith('Bearer ') ? verifyToken(auth.substring(7)) : null
+        if (!decoded || decoded.role !== 'ADMIN') {
+            return NextResponse.json({ error: 'Admin yetkisi gerekli' }, { status: decoded ? 403 : 401 })
+        }
+
         const body = await request.json()
         console.log('=== PRODUCT CREATE API CALLED ===')
         console.log('Request body:', body)

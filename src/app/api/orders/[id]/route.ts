@@ -80,11 +80,22 @@ export async function GET(
                 },
                 shippingAddress: true,
                 billingAddress: true,
-                payments: { orderBy: { createdAt: 'desc' } }
+                payments: {
+                    orderBy: { createdAt: 'desc' },
+                    select: { id: true, amount: true, method: true, status: true, createdAt: true, gatewayResponse: true }
+                }
             }
         })
         if (!order) return NextResponse.json({ error: 'Sipariş bulunamadı' }, { status: 404 })
-        return NextResponse.json(order)
+
+        // Misafire banka cevabının tamamı yerine sadece hata mesajı verilir
+        const payments = order.payments.map(p => {
+            let g: Record<string, any> = {}
+            try { g = JSON.parse(p.gatewayResponse || '{}') } catch { }
+            const safe = { error: g.error, ErrMsg: g.ErrMsg, ProcReturnCode: g.ProcReturnCode, procReturnCode: g.procReturnCode }
+            return { ...p, gatewayResponse: JSON.stringify(safe) }
+        })
+        return NextResponse.json({ ...order, payments })
     } catch (error) {
         console.error('Error fetching order:', error)
         return NextResponse.json({ error: 'Sipariş getirilirken bir hata oluştu' }, { status: 500 })
@@ -125,14 +136,11 @@ export async function PUT(
                 items: {
                     include: {
                         product: {
-                            select: { name: true, images: true, sku: true },
-                            include: {
-                                category: {
-                                    select: {
-                                        id: true,
-                                        name: true
-                                    }
-                                }
+                            select: {
+                                name: true,
+                                images: true,
+                                sku: true,
+                                category: { select: { id: true, name: true } }
                             }
                         }
                     }

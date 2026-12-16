@@ -32,6 +32,7 @@ interface Address {
 interface Order {
   id: string
   orderNumber: string
+  paymentStatus?: string
   totalAmount: number
   shippingFee: number
   finalAmount: number

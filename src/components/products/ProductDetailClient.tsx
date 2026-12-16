@@ -121,6 +121,16 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
     return attributes
   }
 
+  // Tek özellikli (öğrenci) varyasyonlarda: değer -> varyasyon stoğu. Stok 0 = ödemesi alınmış.
+  const isValuePaid = (attributeName: string, value: string) => {
+    const matches = product.variations?.filter((variation) =>
+      variation.attributes.some(
+        (attr) => getAttributeDisplayName(attr.attributeValue.attributeId) === attributeName && attr.attributeValue.value === value
+      )
+    ) || []
+    return matches.length > 0 && matches.every((v) => v.stock === 0)
+  }
+
   const handleAttributeChange = (attributeName: string, value: string) => {
     const next = { ...selectedAttributes, [attributeName]: value }
     setSelectedAttributes(next)
@@ -226,6 +236,8 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                   )}
               </div>
 
+              {/* Öğrencili ürünlerde stok göstergesi anlamsız (her öğrenci tek ödeme) */}
+              {product.productType === 'SIMPLE' && (
               <div className="flex items-center space-x-2">
                 {effectiveStock === -1 && (
                   <>
@@ -256,6 +268,7 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                   </>
                 )}
               </div>
+              )}
             </div>
           )}
 
@@ -301,18 +314,24 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
                             {openDropdowns[attributeName] && (
                               <div className="absolute z-10 w-full mt-1 bg-white border border-gray-300 rounded-lg shadow-lg max-h-60 overflow-y-auto">
-                                {values.map((value) => (
-                                  <button
-                                    key={`${attributeName}-${value}`}
-                                    onClick={() => {
-                                      handleAttributeChange(attributeName, value)
-                                      toggleDropdown(attributeName)
-                                    }}
-                                    className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100 focus:bg-gray-100 focus:outline-none"
-                                  >
-                                    {value}
-                                  </button>
-                                ))}
+                                {values.map((value) => {
+                                  const paid = isValuePaid(attributeName, value)
+                                  return (
+                                    <button
+                                      key={`${attributeName}-${value}`}
+                                      disabled={paid}
+                                      onClick={() => {
+                                        if (paid) return
+                                        handleAttributeChange(attributeName, value)
+                                        toggleDropdown(attributeName)
+                                      }}
+                                      className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100 focus:bg-gray-100 focus:outline-none disabled:text-gray-400 disabled:hover:bg-white disabled:cursor-not-allowed flex justify-between"
+                                    >
+                                      <span>{value}</span>
+                                      {paid && <span className="text-xs text-green-700">Ödendi</span>}
+                                    </button>
+                                  )
+                                })}
                               </div>
                             )}
                           </div>
@@ -373,7 +392,7 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                       </div>
                       <button
                         onClick={handleAddToCart}
-                        disabled={!selectedVariation}
+                        disabled={!selectedVariation || selectedVariation.stock === 0}
                         className="flex-1 bg-blue-600 text-white px-6 py-3 rounded-lg font-medium hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
                       >
                         <ShoppingCart className="h-5 w-5 mr-2" />
@@ -384,6 +403,11 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                     {!selectedVariation && (
                       <div className="text-sm text-gray-600 bg-yellow-50 p-3 rounded-lg">
                         Lütfen öğrenciyi seçin
+                      </div>
+                    )}
+                    {selectedVariation && selectedVariation.stock === 0 && (
+                      <div className="text-sm text-green-800 bg-green-50 p-3 rounded-lg">
+                        Bu öğrenci için ödeme alınmış. Tekrar ödeme yapmanıza gerek yok.
                       </div>
                     )}
                   </div>
