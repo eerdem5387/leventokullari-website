@@ -86,19 +86,6 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: 'Ödeme tutarı uyuşmuyor' }, { status: 400 })
         }
 
-        // Bu siparişteki öğrenci için başka bir siparişte ödeme alınmışsa bankaya gönderme
-        const alreadyPaid = await prisma.orderItem.findFirst({
-            where: {
-                variationId: { in: order.items.map(i => i.variationId).filter((v): v is string => !!v) },
-                order: { paymentStatus: 'COMPLETED', id: { not: order.id } }
-            },
-            select: { order: { select: { orderNumber: true } } }
-        })
-        if (alreadyPaid) {
-            return NextResponse.json({
-                error: `Bu öğrenci için ödeme daha önce alınmış (Sipariş ${alreadyPaid.order.orderNumber}). Tekrar ödeme yapmayın; sorunuz varsa okulla iletişime geçin.`
-            }, { status: 409 })
-        }
 
         // Sadece Kredi Kartı için Ziraat POS başlatılır
         if (paymentData.method === 'CREDIT_CARD') {

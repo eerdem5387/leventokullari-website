@@ -134,16 +134,13 @@ export async function POST(request: NextRequest) {
                 }
                 if (!variation.product.isActive || !variation.isActive) throw new ValidationError('Ürün aktif değil')
 
-                // Öğrenci için daha önce ödeme alınmış mı?
-                const paidBefore = await prisma.orderItem.findFirst({
-                    where: { variationId: item.variationId, order: { paymentStatus: 'COMPLETED' } },
-                    select: { id: true }
-                })
-                if (paidBefore || variation.stock === 0) {
-                    throw new ValidationError('Seçtiğiniz öğrenci için ödeme daha önce alınmış. Tekrar ödeme yapmanız gerekmiyor; sorunuz varsa okulla iletişime geçin.')
+                // Not: Aynı öğrenci için düzenli (tekrarlı) ödeme alındığı için geçmiş ödeme engel değildir.
+                // Stok 0 sadece admin'in o seçeneği kapattığı anlamına gelir.
+                if (variation.stock === 0) {
+                    throw new ValidationError('Bu öğrenci için şu anda ödeme alınamıyor. Lütfen okulla iletişime geçin.')
                 }
                 if (variation.stock !== -1 && variation.stock < item.quantity) {
-                    throw new ValidationError('Bu öğrenci için yalnızca bir ödeme yapılabilir. Lütfen adedi 1 yapın.')
+                    throw new ValidationError('Seçilen adet için yeterli stok yok. Lütfen adedi azaltın.')
                 }
                 const unitPrice = Number(variation.price)
                 if (!(unitPrice > 0)) throw new ValidationError('Bu seçenek için tutar tanımlı değil. Lütfen okulla iletişime geçin.')

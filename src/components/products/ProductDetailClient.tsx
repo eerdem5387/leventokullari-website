@@ -121,16 +121,6 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
     return attributes
   }
 
-  // Tek özellikli (öğrenci) varyasyonlarda: değer -> varyasyon stoğu. Stok 0 = ödemesi alınmış.
-  const isValuePaid = (attributeName: string, value: string) => {
-    const matches = product.variations?.filter((variation) =>
-      variation.attributes.some(
-        (attr) => getAttributeDisplayName(attr.attributeValue.attributeId) === attributeName && attr.attributeValue.value === value
-      )
-    ) || []
-    return matches.length > 0 && matches.every((v) => v.stock === 0)
-  }
-
   const handleAttributeChange = (attributeName: string, value: string) => {
     const next = { ...selectedAttributes, [attributeName]: value }
     setSelectedAttributes(next)
@@ -314,24 +304,18 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
                             {openDropdowns[attributeName] && (
                               <div className="absolute z-10 w-full mt-1 bg-white border border-gray-300 rounded-lg shadow-lg max-h-60 overflow-y-auto">
-                                {values.map((value) => {
-                                  const paid = isValuePaid(attributeName, value)
-                                  return (
-                                    <button
-                                      key={`${attributeName}-${value}`}
-                                      disabled={paid}
-                                      onClick={() => {
-                                        if (paid) return
-                                        handleAttributeChange(attributeName, value)
-                                        toggleDropdown(attributeName)
-                                      }}
-                                      className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100 focus:bg-gray-100 focus:outline-none disabled:text-gray-400 disabled:hover:bg-white disabled:cursor-not-allowed flex justify-between"
-                                    >
-                                      <span>{value}</span>
-                                      {paid && <span className="text-xs text-green-700">Ödendi</span>}
-                                    </button>
-                                  )
-                                })}
+                                {values.map((value) => (
+                                  <button
+                                    key={`${attributeName}-${value}`}
+                                    onClick={() => {
+                                      handleAttributeChange(attributeName, value)
+                                      toggleDropdown(attributeName)
+                                    }}
+                                    className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100 focus:bg-gray-100 focus:outline-none"
+                                  >
+                                    {value}
+                                  </button>
+                                ))}
                               </div>
                             )}
                           </div>
@@ -406,8 +390,8 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                       </div>
                     )}
                     {selectedVariation && selectedVariation.stock === 0 && (
-                      <div className="text-sm text-green-800 bg-green-50 p-3 rounded-lg">
-                        Bu öğrenci için ödeme alınmış. Tekrar ödeme yapmanıza gerek yok.
+                      <div className="text-sm text-gray-700 bg-gray-100 p-3 rounded-lg">
+                        Bu öğrenci için şu anda ödeme alınamıyor. Lütfen okulla iletişime geçin.
                       </div>
                     )}
                   </div>
